@@ -1,0 +1,10 @@
+[project]
+name = "mqttacl"
+version = "0.1.0"
+description = "MQTT topic wildcard matching and per-client ACL exercises"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
