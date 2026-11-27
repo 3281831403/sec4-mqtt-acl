@@ -15,6 +15,9 @@ ACTIONS = ("sub", "pub", "both")
 SUBSCRIBE_ACTIONS = ("sub", "both")
 PUBLISH_ACTIONS = ("pub", "both")
 
+SINGLE_WILDCARD = "+"
+MULTI_WILDCARD = "#"
+
 
 def _policy(policy=None):
     """Return a policy dictionary filled with the defaults."""
@@ -33,8 +36,36 @@ def _levels(topic):
 
 
 def _has_wildcard(levels):
+    """Return True when a level is exactly a wildcard token."""
+    return any(level in (SINGLE_WILDCARD, MULTI_WILDCARD) for level in levels)
+
+
+def _contains_wildcard(levels):
     """Return True when any level carries a wildcard character."""
-    return any("+" in level or "#" in level for level in levels)
+    return any(
+        SINGLE_WILDCARD in level or MULTI_WILDCARD in level for level in levels
+    )
+
+
+def _valid_pattern_levels(levels):
+    """Return True when wildcards occupy whole levels in legal positions."""
+    for index, level in enumerate(levels):
+        if level == MULTI_WILDCARD:
+            if index != len(levels) - 1:
+                return False
+        elif level == SINGLE_WILDCARD:
+            continue
+        elif SINGLE_WILDCARD in level or MULTI_WILDCARD in level:
+            return False
+    return True
+
+
+def _pattern_levels(pattern):
+    """Return the validated pattern levels, or None when the pattern is bad."""
+    levels = _levels(pattern)
+    if levels is None or not _valid_pattern_levels(levels):
+        return None
+    return levels
 
 
 def _rules_for(acl, client, actions):
@@ -61,13 +92,13 @@ def _rules_for(acl, client, actions):
 
 
 def parse_topic(topic):
-    """Split a topic into its levels."""
+    """Split a topic into its lower-case levels."""
     if not isinstance(topic, str) or not topic:
         raise ValueError("topic must be a non-empty string")
     levels = topic.split("/")
     if not all(levels):
         raise ValueError("topic levels must not be empty")
-    return levels
+    return [level.lower() for level in levels]
 
 
 def check_wildcard(topic, policy=None):
@@ -80,32 +111,71 @@ def check_wildcard(topic, policy=None):
         return False
     if len(levels) > settings["max_levels"]:
         return False
-    if not settings["allow_wildcards"]:
-        return not _has_wildcard(levels)
-    if "#" in topic and not topic.endswith("#"):
+    if not _valid_pattern_levels(levels):
+        return False
+    if not settings["allow_wildcards"] and _has_wildcard(levels):
         return False
     return True
+
+
+def _match_levels(topic_levels, pattern_levels):
+    """Match concrete topic levels against validated pattern levels."""
+    for index, expected in enumerate(pattern_levels):
+        if expected == MULTI_WILDCARD:
+            # A trailing multi-level wildcard covers zero or more levels.
+            return True
+        if index >= len(topic_levels):
+            return False
+        if expected == SINGLE_WILDCARD:
+            # A single-level wildcard covers exactly one level.
+            continue
+        if expected != topic_levels[index]:
+            return False
+    return len(topic_levels) == len(pattern_levels)
 
 
 def match(topic, pattern):
     """Return True when the topic is covered by the pattern."""
     topic_levels = _levels(topic)
-    pattern_levels = _levels(pattern)
+    pattern_levels = _pattern_levels(pattern)
     if topic_levels is None or pattern_levels is None:
-        return True
-    if pattern_levels == ["#"]:
-        return True
-    if pattern_levels[-1] == "#":
-        stem = "/".join(pattern_levels[:-1])
-        return "/".join(topic_levels).startswith(stem)
-    if len(topic_levels) != len(pattern_levels):
         return False
-    for expected, actual in zip(pattern_levels, topic_levels):
-        if expected == "#":
-            continue
-        if expected != actual:
+    return _match_levels(topic_levels, pattern_levels)
+
+
+def _covers(pattern_levels, request_levels):
+    """Return True when the authorized pattern covers the subscription."""
+    index = 0
+    for requested in request_levels:
+        if index >= len(pattern_levels):
             return False
-    return True
+        expected = pattern_levels[index]
+        if expected == MULTI_WILDCARD:
+            # A trailing multi-level wildcard covers any remaining levels.
+            return True
+        if requested == MULTI_WILDCARD:
+            # Only a multi-level wildcard can cover arbitrary levels.
+            return False
+        if requested == SINGLE_WILDCARD:
+            # A single-level request needs a wildcard on the rule as well.
+            if expected != SINGLE_WILDCARD:
+                return False
+            index += 1
+            continue
+        if expected == SINGLE_WILDCARD:
+            index += 1
+            continue
+        if expected != requested:
+            return False
+        index += 1
+    if index == len(pattern_levels):
+        return True
+    # The remaining pattern may only be a trailing multi-level wildcard,
+    # which also covers zero levels.
+    return (
+        len(pattern_levels) - index == 1
+        and pattern_levels[index] == MULTI_WILDCARD
+    )
 
 
 def authorize_sub(acl, client, topic):
@@ -114,18 +184,27 @@ def authorize_sub(acl, client, topic):
     if levels is None:
         return False
     rules = _rules_for(acl, client, SUBSCRIBE_ACTIONS)
-    if _has_wildcard(levels):
-        return bool(rules)
+    if _contains_wildcard(levels):
+        # A wildcard request must be legal and covered by a matching rule.
+        if not check_wildcard(topic):
+            return False
+        for rule in rules:
+            pattern_levels = _pattern_levels(rule.get("topic", ""))
+            if pattern_levels is None:
+                continue
+            if _covers(pattern_levels, levels):
+                return True
+        return False
     return any(match(topic, rule.get("topic", "")) for rule in rules)
 
 
 def authorize_pub(acl, client, topic):
     """Return True when the client may publish to the topic."""
     levels = _levels(topic)
-    if levels is None or _has_wildcard(levels):
+    if levels is None or _contains_wildcard(levels):
         return False
     rules = _rules_for(acl, client, PUBLISH_ACTIONS)
-    return bool(rules)
+    return any(match(topic, rule.get("topic", "")) for rule in rules)
 
 
 def check_retained(msg, acl, client):
@@ -135,7 +214,9 @@ def check_retained(msg, acl, client):
     topic = msg.get("topic")
     if not isinstance(topic, str) or not topic:
         return False
-    return True
+    # Retained messages share the subscription authorization; the retained
+    # flag itself never adds any extra allowance.
+    return authorize_sub(acl, client, topic)
 
 
 def validate_acl(acl):
@@ -163,7 +244,7 @@ def validate_acl(acl):
             if not check_wildcard(pattern):
                 issues.append(label + " has an illegal wildcard placement")
             first = pattern.split("/")[0]
-            if first in ("+", "#"):
+            if first in (SINGLE_WILDCARD, MULTI_WILDCARD):
                 issues.append(label + " is too broad")
     return issues
 
@@ -171,22 +252,28 @@ def validate_acl(acl):
 def mqtt_batch(requests, acl):
     """Return a mapping of request id to authorization verdict."""
     results = {}
-    decided = {}
-    for request in requests:
+    try:
+        iterator = iter(requests)
+    except TypeError:
+        return results
+    for request in iterator:
         if not isinstance(request, dict):
             continue
         identifier = request.get("id")
         if identifier is None:
             continue
         client = request.get("client", "")
-        if client in decided:
-            results[identifier] = decided[client]
-            continue
         topic = request.get("topic", "")
-        if request.get("action") == "pub":
+        action = request.get("action")
+        if action == "pub":
             verdict = authorize_pub(acl, client, topic)
-        else:
+        elif action == "sub":
             verdict = authorize_sub(acl, client, topic)
-        decided[client] = verdict
-        results[identifier] = verdict
+        else:
+            verdict = False
+        try:
+            results[identifier] = bool(verdict)
+        except TypeError:
+            # An unhashable request id cannot be reported; skip only it.
+            continue
     return results
